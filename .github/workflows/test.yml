@@ -1,0 +1,458 @@
+name: Test
+
+on:
+  workflow_dispatch:
+    inputs:
+      gapps_url:
+        description: 'GApps firmware URL'
+        required: false
+        default: 'https://mirror.tejas101k.workers.dev/0:/Project_Infinity-X-4.2-vayu-06.11.2026-GAPPS-OFFICIAL.zip'
+      vanilla_url:
+        description: 'Vanilla firmware URL'
+        required: false
+        default: 'https://mirror.tejas101k.workers.dev/0:/Project_Infinity-X-4.2-vayu-06.11.2026-VANILLA-OFFICIAL.zip'
+
+permissions:
+  contents: read
+
+jobs:
+  diff:
+    name: Full GApps vs Vanilla Diff
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+
+    env:
+      WORK_ROOT: /mnt/work
+      PARTITIONS: "system system_ext product"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            erofs-utils e2fsprogs android-sdk-libsparse-utils zip unzip \
+            xz-utils brotli attr acl p7zip-full curl wget jq file rsync \
+            build-essential liblz4-dev liblzma-dev libzstd-dev uuid-dev \
+            libselinux1-dev libfuse-dev pkg-config autoconf automake libtool \
+            python3 python3-pip
+
+      - name: Create working directories on ext4 (/mnt/work)
+        run: |
+          sudo mkdir -p "$WORK_ROOT"
+          sudo chown $USER:$USER "$WORK_ROOT"
+          mkdir -p "$WORK_ROOT/gapps" "$WORK_ROOT/vanilla" "$WORK_ROOT/work" \
+                   "$WORK_ROOT/otaripper" "$WORK_ROOT/erofs-utils-src" "$WORK_ROOT/tmp" \
+                   "$WORK_ROOT/report"
+          df -T "$WORK_ROOT"
+
+      - name: Build erofs-utils from source (>= 1.8 for fsck.erofs --xattrs)
+        run: |
+          set -e
+          SRC="$WORK_ROOT/erofs-utils-src"
+          git clone --depth=1 --branch v1.8.2 \
+            https://git.kernel.org/pub/scm/linux/kernel/git/xiang/erofs-utils.git "$SRC"
+          cd "$SRC"
+          ./autogen.sh
+          ./configure --prefix=/usr/local --enable-fuse
+          make -j$(nproc)
+          sudo make install
+          sudo ldconfig
+          which mkfs.erofs fsck.erofs dump.erofs erofsfuse || true
+
+      - name: Install otaripper
+        run: |
+          set -e
+          URL=$(curl -sL https://api.github.com/repos/syedinsaf/otaripper/releases/latest \
+            | jq -r '.assets[] | select(.name | test("linux-static-x86_64.*\\.tar\\.gz$")) | .browser_download_url' \
+            | head -1)
+          [ -z "$URL" ] && URL=$(curl -sL https://api.github.com/repos/syedinsaf/otaripper/releases/latest \
+            | jq -r '.assets[] | select(.name | test("linux.*x86_64.*\\.tar\\.gz$")) | .browser_download_url' \
+            | head -1)
+          mkdir -p "$WORK_ROOT/otaripper"
+          curl -L -o "$WORK_ROOT/otaripper.tar.gz" "$URL"
+          tar --no-same-owner --no-same-permissions -xzf "$WORK_ROOT/otaripper.tar.gz" -C "$WORK_ROOT/otaripper" || true
+          BIN=$(find "$WORK_ROOT/otaripper" -maxdepth 2 -type f -name 'otaripper*' -executable | head -1)
+          [ -z "$BIN" ] && BIN=$(find "$WORK_ROOT/otaripper" -maxdepth 2 -type f -name 'otaripper*' | head -1)
+          sudo cp "$BIN" /usr/local/bin/otaripper
+          sudo chmod +x /usr/local/bin/otaripper
+          otaripper --version 2>&1 | head -3 || true
+
+      - name: Download GApps firmware
+        run: |
+          echo "Downloading GApps firmware from: ${{ github.event.inputs.gapps_url }}"
+          curl -L --retry 5 --retry-delay 5 --retry-connrefused \
+            -o "$WORK_ROOT/gapps/image" "${{ github.event.inputs.gapps_url }}"
+          ls -lh "$WORK_ROOT/gapps/image"
+
+      - name: Download Vanilla firmware
+        run: |
+          echo "Downloading Vanilla firmware from: ${{ github.event.inputs.vanilla_url }}"
+          curl -L --retry 5 --retry-delay 5 --retry-connrefused \
+            -o "$WORK_ROOT/vanilla/image" "${{ github.event.inputs.vanilla_url }}"
+          ls -lh "$WORK_ROOT/vanilla/image"
+
+      - name: Extract GApps archive and payload.bin
+        run: |
+          set -euo pipefail
+          cd "$WORK_ROOT/gapps"
+          mkdir -p extracted
+
+          if unzip -o image -d extracted >/dev/null 2>&1; then
+            echo "GApps: unzip OK"
+          elif xz -dk image 2>/dev/null; then
+            echo "GApps: xz OK"
+            [ -f image ] && mv image extracted/system.img
+          else
+            echo "GApps: raw image"
+            mv image extracted/system.img
+          fi
+
+          if [ -f extracted/payload.bin ]; then
+            echo "GApps: payload.bin detected, extracting with otaripper..."
+            mkdir -p extracted/images
+            otaripper extracted/payload.bin -o extracted/images -p system,system_ext,product,vendor || \
+              otaripper extracted/payload.bin -o extracted/images || true
+            for p in system system_ext product vendor; do
+              find extracted/images -maxdepth 2 -name "${p}.img" -exec mv {} extracted/ \; 2>/dev/null || true
+            done
+          fi
+
+          if find extracted -maxdepth 1 -name '*.new.dat.br' -print -quit | grep -q .; then
+            echo "GApps: block-OTA detected, decoding..."
+            curl -fsSL -o "$WORK_ROOT/tmp/sdat2img.py" \
+              https://raw.githubusercontent.com/xpirt/sdat2img/master/sdat2img.py || true
+            chmod +x "$WORK_ROOT/tmp/sdat2img.py" || true
+            for part in system system_ext product vendor; do
+              br="extracted/${part}.new.dat.br"; dat="extracted/${part}.new.dat"
+              tl="extracted/${part}.transfer.list"; img="extracted/${part}.img"
+              if [ -f "$br" ] && [ -f "$tl" ]; then
+                brotli -d -f -o "$dat" "$br"
+                python3 "$WORK_ROOT/tmp/sdat2img.py" "$tl" "$dat" "$img" 2>/dev/null || true
+                rm -f "$dat"
+              fi
+            done
+          fi
+
+          ls -lh extracted/
+
+      - name: Extract Vanilla archive and payload.bin
+        run: |
+          set -euo pipefail
+          cd "$WORK_ROOT/vanilla"
+          mkdir -p extracted
+
+          if unzip -o image -d extracted >/dev/null 2>&1; then
+            echo "Vanilla: unzip OK"
+          elif xz -dk image 2>/dev/null; then
+            echo "Vanilla: xz OK"
+            [ -f image ] && mv image extracted/system.img
+          else
+            echo "Vanilla: raw image"
+            mv image extracted/system.img
+          fi
+
+          if [ -f extracted/payload.bin ]; then
+            echo "Vanilla: payload.bin detected, extracting with otaripper..."
+            mkdir -p extracted/images
+            otaripper extracted/payload.bin -o extracted/images -p system,system_ext,product,vendor || \
+              otaripper extracted/payload.bin -o extracted/images || true
+            for p in system system_ext product vendor; do
+              find extracted/images -maxdepth 2 -name "${p}.img" -exec mv {} extracted/ \; 2>/dev/null || true
+            done
+          fi
+
+          if find extracted -maxdepth 1 -name '*.new.dat.br' -print -quit | grep -q .; then
+            echo "Vanilla: block-OTA detected, decoding..."
+            curl -fsSL -o "$WORK_ROOT/tmp/sdat2img.py" \
+              https://raw.githubusercontent.com/xpirt/sdat2img/master/sdat2img.py || true
+            chmod +x "$WORK_ROOT/tmp/sdat2img.py" || true
+            for part in system system_ext product vendor; do
+              br="extracted/${part}.new.dat.br"; dat="extracted/${part}.new.dat"
+              tl="extracted/${part}.transfer.list"; img="extracted/${part}.img"
+              if [ -f "$br" ] && [ -f "$tl" ]; then
+                brotli -d -f -o "$dat" "$br"
+                python3 "$WORK_ROOT/tmp/sdat2img.py" "$tl" "$dat" "$img" 2>/dev/null || true
+                rm -f "$dat"
+              fi
+            done
+          fi
+
+          ls -lh extracted/
+
+      - name: Extract partitions to raw trees
+        run: |
+          set -euo pipefail
+          cd "$WORK_ROOT/work"
+
+          extract_image() {
+            local img="$1" out="$2"
+            rm -rf "$out"; mkdir -p "$out"
+            echo "  Image: $img"
+            local ftype
+            ftype=$(file -b "$img" 2>/dev/null || echo "unknown")
+            echo "  file(1): $ftype"
+
+            if echo "$ftype" | grep -qi "erofs"; then
+              if fsck.erofs --extract="$out" --xattrs --preserve "$img" >/dev/null 2>&1; then
+                echo "  OK: fsck.erofs --extract (EROFS)"
+              else
+                echo "  ERROR: fsck.erofs failed"
+                return 1
+              fi
+            else
+              local mnt="$WORK_ROOT/tmp/mnt_$$"
+              rm -rf "$mnt"; mkdir -p "$mnt"
+              local mounted=0
+              if sudo mount -o loop,ro "$img" "$mnt" >/dev/null 2>&1; then
+                mounted=1
+              elif simg2img "$img" "${img}.raw" >/dev/null 2>&1 && \
+                   sudo mount -o loop,ro "${img}.raw" "$mnt" >/dev/null 2>&1; then
+                mounted=1
+              fi
+              if [ "$mounted" -eq 1 ]; then
+                echo "  OK: mount loop (non-EROFS)"
+                sudo rsync -aHAX --numeric-ids --exclude=lost+found "$mnt"/ "$out"/
+                sudo umount "$mnt" || { echo "  ERROR: umount failed"; return 1; }
+                rm -rf "$mnt"
+              else
+                if command -v debugfs >/dev/null 2>&1 && \
+                   debugfs -R "rdump / $out" "$img" >/dev/null 2>&1; then
+                  echo "  OK: debugfs rdump"
+                else
+                  echo "  ERROR: cannot extract $img"; rm -rf "$mnt"; return 1
+                fi
+              fi
+            fi
+
+            sudo chown -R "$USER:$USER" "$out" || true
+            sudo find "$out" -exec chattr -i {} + 2>/dev/null || true
+            local n
+            n=$(find "$out" -mindepth 1 -not -path "$out/lost+found" -not -path "$out/lost+found/*" 2>/dev/null | wc -l)
+            echo "  entries: $n"
+            [ "$n" -ge 10 ] || { echo "  ERROR: empty tree"; return 1; }
+          }
+
+          for side in gapps vanilla; do
+            for part in $PARTITIONS vendor; do
+              img=$(find "$WORK_ROOT/$side/extracted" -maxdepth 2 -name "${part}.img" 2>/dev/null | head -1)
+              if [ -n "$img" ]; then
+                echo "${side} ${part}: $img"
+                extract_image "$img" "${side}_${part}_raw" || echo "WARN: ${side} ${part} failed"
+              else
+                echo "SKIP: ${side} ${part}.img not found"
+              fi
+            done
+          done
+
+      - name: Build manifests and full diff report
+        run: |
+          set -euo pipefail
+          cd "$WORK_ROOT/work"
+          REPORT="$WORK_ROOT/report"
+          mkdir -p "$REPORT"
+
+          # Manifest builder: prints "TYPE\tPATH\tSIG"
+          #   TYPE: F (regular file), L (symlink), D (directory)
+          #   SIG : for F — "size:sha256:<hex>" (sha256 only if <64MiB, else "size:mtime:<ts>")
+          #         for L — target path
+          #         for D — "-"
+          build_manifest() {
+            local root="$1" out="$2"
+            : > "$out"
+            [ -d "$root" ] || return 0
+            (
+              cd "$root" || exit 0
+              find . -mindepth 1 \
+                -not -path './lost+found' -not -path './lost+found/*' \
+                \( -type f -o -type l -o -type d \) -print0
+            ) | while IFS= read -r -d '' p; do
+              rel="${p#./}"
+              if [ -L "$root/$rel" ]; then
+                printf 'L\t%s\t%s\n' "$rel" "$(readlink "$root/$rel")"
+              elif [ -f "$root/$rel" ]; then
+                local sz
+                sz=$(stat -c %s "$root/$rel" 2>/dev/null || echo 0)
+                if [ "$sz" -lt 67108864 ]; then
+                  local h
+                  h=$(sha256sum "$root/$rel" 2>/dev/null | awk '{print $1}')
+                  printf 'F\t%s\tsize:%s:sha256:%s\n' "$rel" "$sz" "$h"
+                else
+                  local mt
+                  mt=$(stat -c %Y "$root/$rel" 2>/dev/null || echo 0)
+                  printf 'F\t%s\tsize:%s:mtime:%s\n' "$rel" "$sz" "$mt"
+                fi
+              elif [ -d "$root/$rel" ]; then
+                printf 'D\t%s\t-\n' "$rel"
+              fi
+            done | sort -t $'\t' -k2,2 > "$out"
+          }
+
+          # Compare two manifests for one partition
+          # Outputs into $REPORT/<part>.* files and prints summary
+          compare_part() {
+            local part="$1"
+            local gman="manifest_g_${part}.tsv"
+            local vman="manifest_v_${part}.tsv"
+            local gdir="gapps_${part}_raw"
+            local vdir="vanilla_${part}_raw"
+
+            [ -d "$gdir" ] || { echo "SKIP $part: no gapps dir"; return; }
+            [ -d "$vdir" ] || { echo "SKIP $part: no vanilla dir"; return; }
+
+            echo ""
+            echo "############################################################"
+            echo "### PARTITION: $part"
+            echo "############################################################"
+
+            echo "Building manifests..."
+            build_manifest "$gdir" "$gman"
+            build_manifest "$vdir" "$vman"
+
+            local g_count v_count
+            g_count=$(wc -l < "$gman")
+            v_count=$(wc -l < "$vman")
+            echo "GApps entries:   $g_count"
+            echo "Vanilla entries: $v_count"
+
+            # only in vanilla (F or L, present in vanilla, absent in gapps)
+            awk -F'\t' '
+              NR==FNR { g[$2]=1; next }
+              ($1=="F"||$1=="L") && !($2 in g) { print $1"\t"$2"\t"$3 }
+            ' "$gman" "$vman" > "$REPORT/${part}.only_in_vanilla.tsv"
+
+            # only in gapps
+            awk -F'\t' '
+              NR==FNR { v[$2]=1; next }
+              ($1=="F"||$1=="L") && !($2 in v) { print $1"\t"$2"\t"$3 }
+            ' "$vman" "$gman" > "$REPORT/${part}.only_in_gapps.tsv"
+
+            # different (present in both, same type, different sig)
+            awk -F'\t' '
+              NR==FNR { gh[$2]=$3; gt[$2]=$1; next }
+              ($1=="F"||$1=="L") && (($2 in gh)) && (gt[$2]==$1) && (gh[$2] != $3) {
+                print $1"\t"$2"\t"gh[$2]"\t"$3
+              }
+            ' "$gman" "$vman" > "$REPORT/${part}.different.tsv"
+
+            # type mismatch (one is F, other is L or D)
+            awk -F'\t' '
+              NR==FNR { gt[$2]=$1; next }
+              (($2 in gt)) && (gt[$2] != $1) { print gt[$2]"\t"$1"\t"$2 }
+            ' "$gman" "$vman" > "$REPORT/${part}.type_mismatch.tsv"
+
+            # identical (present in both, same type, same sig)
+            awk -F'\t' '
+              NR==FNR { gh[$2]=$3; gt[$2]=$1; next }
+              (($2 in gh)) && (gt[$2]==$1) && (gh[$2] == $3) { c++ }
+              END { print c+0 }
+            ' "$gman" "$vman" > "$REPORT/${part}.identical_count.txt"
+
+            local n_only_v n_only_g n_diff n_type n_ident
+            n_only_v=$(wc -l < "$REPORT/${part}.only_in_vanilla.tsv")
+            n_only_g=$(wc -l < "$REPORT/${part}.only_in_gapps.tsv")
+            n_diff=$(wc -l   < "$REPORT/${part}.different.tsv")
+            n_type=$(wc -l   < "$REPORT/${part}.type_mismatch.tsv")
+            n_ident=$(cat    "$REPORT/${part}.identical_count.txt")
+
+            echo ""
+            echo "=== SUMMARY for $part ==="
+            echo "  only in vanilla:  $n_only_v"
+            echo "  only in gapps:    $n_only_g"
+            echo "  different:        $n_diff"
+            echo "  type mismatch:    $n_type"
+            echo "  identical:        $n_ident"
+
+            # Print everything to stdout (visible in workflow log)
+            echo ""
+            echo "--- [${part}] ONLY IN VANILLA (${n_only_v}) ---"
+            if [ "$n_only_v" -gt 0 ]; then
+              awk -F'\t' '{printf "  %s\t%s\t%s\n", $1, $2, $3}' "$REPORT/${part}.only_in_vanilla.tsv"
+            else
+              echo "  (none)"
+            fi
+
+            echo ""
+            echo "--- [${part}] ONLY IN GAPPS (${n_only_g}) ---"
+            if [ "$n_only_g" -gt 0 ]; then
+              awk -F'\t' '{printf "  %s\t%s\t%s\n", $1, $2, $3}' "$REPORT/${part}.only_in_gapps.tsv"
+            else
+              echo "  (none)"
+            fi
+
+            echo ""
+            echo "--- [${part}] DIFFERENT (${n_diff}) ---"
+            if [ "$n_diff" -gt 0 ]; then
+              awk -F'\t' '{printf "  %s\t%s\tgapps=%s\tvanilla=%s\n", $1, $2, $3, $4}' "$REPORT/${part}.different.tsv"
+            else
+              echo "  (none)"
+            fi
+
+            echo ""
+            echo "--- [${part}] TYPE MISMATCH (${n_type}) ---"
+            if [ "$n_type" -gt 0 ]; then
+              awk -F'\t' '{printf "  gapps=%s\tvanilla=%s\t%s\n", $1, $2, $3}' "$REPORT/${part}.type_mismatch.tsv"
+            else
+              echo "  (none)"
+            fi
+
+            echo ""
+            echo "--- [${part}] IDENTICAL count: ${n_ident} ---"
+          }
+
+          # Process all partitions
+          for part in $PARTITIONS vendor; do
+            compare_part "$part"
+          done
+
+          # Also list vendor even if only in one side (not compared against the other)
+          for part in vendor; do
+            for side in gapps vanilla; do
+              d="${side}_${part}_raw"
+              if [ -d "$d" ]; then
+                n=$(find "$d" -mindepth 1 -not -path "$d/lost+found" -not -path "$d/lost+found/*" | wc -l)
+                echo ""
+                echo "=== ${side} ${part}: $n entries (no cross-comparison for vendor) ==="
+              fi
+            done
+          done
+
+      - name: Write report index
+        run: |
+          set -euo pipefail
+          REPORT="$WORK_ROOT/report"
+          {
+            echo "# Full GApps vs Vanilla Diff"
+            echo ""
+            echo "GApps:   ${{ github.event.inputs.gapps_url }}"
+            echo "Vanilla: ${{ github.event.inputs.vanilla_url }}"
+            echo "Generated: $(date -u +'%Y-%m-%d %H:%M:%S UTC')"
+            echo ""
+            for part in system system_ext product vendor; do
+              [ -f "$REPORT/${part}.only_in_vanilla.tsv" ] || continue
+              echo "## $part"
+              echo "- only_in_vanilla: $(wc -l < "$REPORT/${part}.only_in_vanilla.tsv")"
+              echo "- only_in_gapps:   $(wc -l < "$REPORT/${part}.only_in_gapps.tsv")"
+              echo "- different:       $(wc -l < "$REPORT/${part}.different.tsv")"
+              echo "- type_mismatch:   $(wc -l < "$REPORT/${part}.type_mismatch.tsv")"
+              echo "- identical:       $(cat "$REPORT/${part}.identical_count.txt")"
+              echo ""
+            done
+          } > "$REPORT/INDEX.md"
+          cat "$REPORT/INDEX.md"
+
+      - name: Upload diff report as artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gapps-vs-vanilla-diff-report
+          path: |
+            /mnt/work/report/INDEX.md
+            /mnt/work/report/*.only_in_vanilla.tsv
+            /mnt/work/report/*.only_in_gapps.tsv
+            /mnt/work/report/*.different.tsv
+            /mnt/work/report/*.type_mismatch.tsv
+            /mnt/work/report/*.identical_count.txt
+          retention-days: 30
